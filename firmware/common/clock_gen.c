@@ -19,6 +19,8 @@
  * Boston, MA 02110-1301, USA.
  */
 
+#include <libopencm3/lpc43xx/creg.h>
+#include <libopencm3/lpc43xx/memorymap.h>
 #include "clock_gen.h"
 
 #include <stdint.h>
@@ -121,6 +123,35 @@ void clock_gen_shutdown(void)
 	si5351c_power_down_all_clocks(&si5351c);
 }
 
+#ifdef IS_EXPANSION_COMPATIBLE
+/*
+ * Mayhem keeps its settings in the battery-backed registers. Returns true if
+ * its "Disable external TCXO" option is set, so that this firmware leaves the
+ * PortaPack oscillator off, ignores CLKIN and runs from the HackRF crystal.
+ *
+ * Any doubt about the stored data means false, which is the stock behaviour.
+ * The registers are not touched while the 32 kHz oscillator is powered down or in
+ * reset, because an access can stall the bus then. Mayhem makes the same check.
+ */
+static bool portapack_tcxo_disabled_by_user(void)
+{
+	const uint32_t creg0_reset32khz = 1u << 2;
+	const uint32_t creg0_pd32khz = 1u << 3;
+	const uint32_t settings_version = 0x10000005; /* data_t.structure_version */
+	const uint32_t misc_config_offset = 0x94;     /* data_t.misc_config */
+	const uint32_t disable_external_tcxo = 1u << 2;
+
+	if ((CREG_CREG0 & (creg0_reset32khz | creg0_pd32khz)) != 0) {
+		return false;
+	}
+	if (MMIO32(BACKUP_REG_BASE) != settings_version) {
+		return false;
+	}
+	return (MMIO32(BACKUP_REG_BASE + misc_config_offset) & disable_external_tcxo) !=
+		0;
+}
+#endif
+
 clock_source_t activate_best_clock_source(void)
 {
 #ifdef IS_EXPANSION_COMPATIBLE
@@ -134,8 +165,17 @@ clock_source_t activate_best_clock_source(void)
 
 	clock_source_t source = CLOCK_SOURCE_HACKRF;
 
+	bool force_crystal = false;
+#ifdef IS_EXPANSION_COMPATIBLE
+	if (IS_EXPANSION_COMPATIBLE) {
+		force_crystal = portapack_present() && portapack_tcxo_disabled_by_user();
+	}
+#endif
+
 	/* Check for external clock input. */
-	if (si5351c_clkin_signal_valid(&si5351c)) {
+	if (force_crystal) {
+		/* Same rule as Mayhem: the option selects the crystal, whatever CLKIN carries. */
+	} else if (si5351c_clkin_signal_valid(&si5351c)) {
 		source = CLOCK_SOURCE_EXTERNAL;
 	} else {
 #ifdef IS_EXPANSION_COMPATIBLE
